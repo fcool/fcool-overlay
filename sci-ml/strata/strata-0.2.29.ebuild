@@ -27,9 +27,12 @@ REQUIRED_USE="
 	hip? ( ${ROCM_REQUIRED_USE} )
 "
 
-# TODO: vision encoder (strata-vision). It has its own CMake tree in terminal/tools/vision (strata-vision is
-# Strata's own reader now: no llama.cpp source, no -DLLAMA_DIR), built for the engine's architectures and shipped
-# inside the engine package; see tools/packaging/build_cuda_linux.sh and tools/packaging/build_hip_linux.sh.
+# The picture reader (strata-vision, its own CMake tree in terminal/tools/vision - Strata's own Qwen vision
+# tower, no llama.cpp source) is built beside the engine and shipped inside the engine component package,
+# which is where the Terminal looks for it (setup.py: <engine folder>/strata-vision). On cuda it is built
+# with the engine's architectures (one program reads on the GPU with --gpu and on the CPU without it);
+# on hip only the plain portable CPU reader is built - the HIP reader (strata-vision-hip) would need the
+# untested HIP path and is left to upstream (see tools/packaging/build_cuda_linux.sh, build_hip_linux.sh).
 # TODO: the hip backend is untested.
 
 COMMON_DEPEND="
@@ -114,12 +117,48 @@ src_configure() {
 	fi
 
 	cmake_src_configure
+
+	# The picture reader (strata-vision): a second CMake tree, terminal/tools/vision, configured
+	# and built beside the engine (see the note at the top of this ebuild).  cuda: STRATA_VISION_CUDA
+	# with the engine's architectures, so the one program reads pictures on the GPU (--gpu) and on
+	# the CPU; hip: only the plain portable CPU reader (the tree's own default) - no HIP runtime is
+	# involved, the HIP reader (strata-vision-hip) is left to upstream's untested HIP path.
+	local engine_build_dir="${BUILD_DIR}"
+	CMAKE_USE_DIR="${S}/terminal/tools/vision"
+	BUILD_DIR="${WORKDIR}/vision-build"
+	mycmakeargs=(
+		# RUNPATH $ORIGIN only: the reader runs from the component folder beside strata and must
+		# not carry the build machine's toolkit lib dirs (tools/packaging/elf_check.py refuses
+		# those; the same three flags as the engine's mycmakeargs above, and the tree sets the
+		# same two properties on the target itself for UNIX)
+		-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+		-DCMAKE_INSTALL_RPATH='$ORIGIN'
+		-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF
+		# AVX2 baseline, runs on any AVX2 PC (the tree's default, passed as upstream's own build
+		# scripts pass it): the CPU kernels pick their tier at run time (own/cpu_caps.h)
+		-DSTRATA_PORTABLE=ON
+	)
+	if use cuda; then
+		mycmakeargs+=(
+			-DSTRATA_VISION_CUDA=ON
+			-DCMAKE_CUDA_ARCHITECTURES="${CUDAARCHS:-75;80;86;89;120}"
+		)
+	fi
+	cmake_src_configure
+	CMAKE_USE_DIR="${S}/engine"
+	BUILD_DIR="${engine_build_dir}"
 }
 
 src_compile() {
 	# since 0.2.16 llama.cpp's MMQ and the strata_kq library (libstrata_kq.so) left the tree: one engine
 	# target for both GPU backends
 	cmake_src_compile strata strata-gguf strata-dequant strata-plan
+
+	# the picture reader, its own CMake tree (configured in src_configure); BUILD_DIR goes back to
+	# the engine's folder afterwards, src_install reads the binaries from there
+	BUILD_DIR="${WORKDIR}/vision-build"
+	cmake_src_compile strata-vision
+	BUILD_DIR="${CMAKE_USE_DIR}_build"
 }
 
 src_install() {
@@ -155,11 +194,28 @@ src_install() {
 	local stage="${T}/engine-stage" backend=$(usex cuda cuda hip) arch archs=()
 	mkdir -p "${stage}" || die
 	cp "${BUILD_DIR}/strata" "${stage}/" || die
+	# The picture reader beside it: package_engine.py's wanted() picks strata-vision up from the
+	# stage folder and ships it inside the component, which is where the Terminal looks for it
+	# (setup.py: <engine folder>/strata-vision). Before the scanelf loop below, so the reader's
+	# libraries get their --allow-lib entries like the engine's
+	cp "${WORKDIR}/vision-build/bin/strata-vision" "${stage}/" || die
 	if use cuda; then
-		local cuda_archs="${CUDAARCHS:-75;80;86;89;120}"
+		local cuda_archs="${CUDAARCHS:-75;80;86;89;120}" cudafull="$(cuda_toolkit_version)"
 		for arch in ${cuda_archs//;/ }; do
 			archs+=( --arch "sm_${arch}" )
 		done
+		# BUILD.json is not optional for a cuda package: package_engine.py runs check_picture_reader on
+		# every one and refuses a reader whose recorded archs do not cover the engine's sm_NN (#3669: such
+		# a reader dies with "device kernel image is invalid" on those cards).  The reader is built for
+		# exactly CUDAARCHS, so archs and vision_archs are that list.  The Terminal reads them back from
+		# the component's BUILD.json (setup.py: engine_archs, reader_archs); cuda and portable are what
+		# tools/strata_bench.py reports - portable is false because the engine is built native
+		# (STRATA_PORTABLE off; a source package is compiled for the machine it runs on)
+		cat > "${stage}/BUILD.json" <<EOF || die
+{"version": "${PV}", "source": "gentoo ebuild",
+ "archs": "${cuda_archs}", "cuda": "${cudafull}",
+ "portable": false, "vision_archs": "${cuda_archs}"}
+EOF
 	else
 		local amdgpu_archs="$(get_amdgpu_flags)"
 		for arch in ${amdgpu_archs//;/ }; do
