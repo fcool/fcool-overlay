@@ -43,4 +43,10 @@ done
 STRATA_PYTHON="${STRATA_PYTHON:-@PYTHON@}"
 export STRATA_PYTHON
 
+# One central install: every engine comes from portage, nothing is downloaded per user.  The signed feed
+# the Control reads to look for a newer engine is pointed at a folder that holds no feed, so that check
+# fails and the installed engine runs (strata_control/shape_engine.py ensure(): offline with an engine
+# installed, the engine runs and nothing is said).  An explicit STRATA_UPDATE_FEED still wins.
+export STRATA_UPDATE_FEED="${STRATA_UPDATE_FEED:-${APP_DIR}/no-feed}"
+
 exec "${APP_DIR}/bin/strata" "$@"
