@@ -35,6 +35,15 @@ REQUIRED_USE="
 # untested HIP path and is left to upstream (see tools/packaging/build_cuda_linux.sh, build_hip_linux.sh).
 # TODO: the hip backend is untested.
 
+# The NemoChonk family (strata_control/nemochonk_family.py: COMPONENT strata-nemochonk, SHAPE nemochonk) is a
+# THIRD CMake tree, engine/src/nemochonk, built beside the engine and the reader and shipped as a shape
+# component: the Control looks for it under <components>/shapes/nemochonk/engine/, not beside the Strata
+# engine (strata_control/shape_engine.py: DIR "shapes", root(shape) holds engine/<package>/).  Its program is
+# the ncx target - the .strata v3.1 pack runtime that loads the family's Ultra / Compact packs - shipped under
+# the name strata-nemochonk (tools/packaging/nemochonk/build.py: cmake_target() picks ncx when the tree builds
+# it, and copies the binary under the package's name).  cuda only: the tree's own HIP path (NEMOCHONK_HIP) is
+# the same untested HIP backend as above and is left to upstream (docs/NEMOCHONK.md).
+
 COMMON_DEPEND="
 	cuda? ( dev-util/nvidia-cuda-toolkit:= )
 	hip? (
@@ -147,6 +156,29 @@ src_configure() {
 	cmake_src_configure
 	CMAKE_USE_DIR="${S}/engine"
 	BUILD_DIR="${engine_build_dir}"
+
+	# The NemoChonk engine: the third CMake tree (see the note at the top of this ebuild).  cuda only; the
+	# tree's HIP path is the same untested backend as above and stays with upstream.
+	if use cuda; then
+		local nemochonk_build_dir="${BUILD_DIR}"
+		CMAKE_USE_DIR="${S}/engine/src/nemochonk"
+		BUILD_DIR="${WORKDIR}/nemochonk-build"
+		mycmakeargs=(
+			# the same three RUNPATH flags as above (elf_check.py refuses a folder of the build machine;
+			# upstream's own recipe passes them, tools/packaging/nemochonk/build.py release_flags) and
+			# NCX_FLEET_RPATH off: the tree's default puts a DT_RPATH $ORIGIN:$ORIGIN/lib on ncx for the
+			# fleet tarball layout, which a release package does not have (build.py turns it off too)
+			-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+			-DCMAKE_INSTALL_RPATH='$ORIGIN'
+			-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF
+			-DNCX_FLEET_RPATH=OFF
+			# the same list as the engine's (CUDAARCHS from make.conf, the ebuild's default otherwise)
+			-DCMAKE_CUDA_ARCHITECTURES="${CUDAARCHS:-75;80;86;89;120}"
+		)
+		cmake_src_configure
+		CMAKE_USE_DIR="${S}/engine"
+		BUILD_DIR="${nemochonk_build_dir}"
+	fi
 }
 
 src_compile() {
@@ -159,6 +191,14 @@ src_compile() {
 	BUILD_DIR="${WORKDIR}/vision-build"
 	cmake_src_compile strata-vision
 	BUILD_DIR="${CMAKE_USE_DIR}_build"
+
+	# The NemoChonk engine (cuda only, configured in src_configure): the ncx target, shipped under the name
+	# strata-nemochonk by src_install
+	if use cuda; then
+		BUILD_DIR="${WORKDIR}/nemochonk-build"
+		cmake_src_compile ncx
+		BUILD_DIR="${CMAKE_USE_DIR}_build"
+	fi
 }
 
 src_install() {
@@ -234,6 +274,34 @@ EOF
 	# Stripping would change the files and break the SHA-256 sums in the package manifest
 	dostrip -x "${app_dir}/components"
 
+	# The NemoChonk engine, as a shape component (strata_control/shape_engine.py: the folder
+	# components/shapes/nemochonk/engine/<package>/).  cuda only, like its build above; the program is ncx
+	# under the package's name strata-nemochonk (tools/packaging/nemochonk/build.py cmake_target())
+	if use cuda; then
+		local nc_stage="${T}/nemochonk-stage" nc_archs="${CUDAARCHS:-75;80;86;89;120}" nc_args=() nc_arch
+		mkdir -p "${nc_stage}" || die
+		cp "${WORKDIR}/nemochonk-build/ncx" "${nc_stage}/strata-nemochonk" || die
+		# The build record beside the program (strata_control/engine_component.py reads BUILD.json, it is
+		# optional): the archs and the toolkit, as the Strata engine's record above
+		cat > "${nc_stage}/BUILD.json" <<EOF || die
+{"version": "${PV}", "source": "gentoo ebuild", "backend": "cuda", "shape": "nemochonk",
+ "archs": "${nc_archs}", "cuda": "$(cuda_toolkit_version)"}
+EOF
+		for nc_arch in ${nc_archs//;/ }; do
+			nc_args+=( --arch "sm_${nc_arch}" )
+		done
+		# the same allow-lib scan as above: the GPU runtime libraries come from the system, not bundled
+		for lib in $(scanelf -qF '%n#F' "${nc_stage}"/* | tr ',' ' '); do
+			nc_args+=( --allow-lib "${lib}" )
+		done
+		mkdir -p "${ED}${app_dir}/components/shapes/nemochonk/engine" || die
+		"${EPYTHON}" tools/packaging/package_engine.py --src "${nc_stage}" --backend cuda --version "${PV}" \
+			--out "${ED}${app_dir}/components/shapes/nemochonk/engine" --platform linux-x86_64 \
+			--build-id "gentoo-${PF}" --shape nemochonk --entrypoint strata-nemochonk "${nc_args[@]}" \
+			|| die "packaging the NemoChonk engine failed"
+		dostrip -x "${app_dir}/components/shapes"
+	fi
+
 	dobin "${BUILD_DIR}"/strata-{gguf,dequant,plan}
 
 	sed -e "s|@APP_DIR@|${EPREFIX}${app_dir}|" -e "s|@PYTHON@|${PYTHON}|" \
@@ -249,4 +317,7 @@ pkg_postinst() {
 	elog "by portage into \${XDG_DATA_HOME:-~/.local/share}/strata/components/engine, so no engine"
 	elog "is downloaded. Models are still downloaded into your home directory on request."
 	elog "Avoid 'strata update': it would download a newer upstream engine next to the system one."
+	# The NemoChonk family is a shape engine of its own (components/shapes/nemochonk/), linked by the wrapper
+	# like the Strata engine; only on cuda (the ebuild builds that engine for cuda alone)
+	use cuda && elog "The NemoChonk family runs on the engine installed by portage as well."
 }
