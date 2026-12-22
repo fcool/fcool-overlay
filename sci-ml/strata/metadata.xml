@@ -7,6 +7,10 @@
 	</maintainer>
 	<use>
 		<flag name="hip">Build the engine for AMD GPUs using HIP/ROCm (untested)</flag>
+		<flag name="glimmer">Build the Muse-Glimmer 1.5 engine (strata-glimmer), a shape component; CUDA only</flag>
+		<flag name="inkling">Build the Inkling-2-Mini engine (strata-inkling), a shape component; CUDA only</flag>
+		<flag name="ling32">Build the Ling-3.2-Air engine (strata-ling32), a shape component; CUDA only</flag>
+		<flag name="nemochonk">Build the NemoChonk engine (strata-nemochonk), a shape component; CUDA only</flag>
 	</use>
 	<upstream>
 		<remote-id type="github">Niko1221/Strata</remote-id>

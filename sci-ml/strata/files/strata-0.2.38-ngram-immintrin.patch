@@ -1,0 +1,19 @@
+strata 0.2.38: ngram.cpp AVX2 build fix (upstream bug)
+
+bf16_dequant_row uses AVX2 intrinsics under "#if defined(__AVX2__)", but
+immintrin.h was only included when __AVX__ was set AND __AVX2__ was not.
+An -march that enables AVX2 (znver2 and others, i.e. portage CXXFLAGS)
+compiles the AVX2 path without the intrinsic types -> "__m128i does not
+name a type". Include immintrin.h whenever __AVX__ is set (AVX2 implies
+AVX). Report upstream: Niko1221/Strata.
+
+--- a/engine/src/kernels/ngram.cpp
++++ b/engine/src/kernels/ngram.cpp
+@@ -29,6 +29,6 @@
+ #include <vector>
+ #include <stdexcept>
+ 
+-#if defined(__AVX__) && !defined(__AVX2__)
++#if defined(__AVX__)
+ #include <immintrin.h>
+ #endif
