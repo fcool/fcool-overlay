@@ -264,36 +264,82 @@ src_configure() {
 
 src_compile() {
 	# since 0.2.16 llama.cpp's MMQ and the strata_kq library (libstrata_kq.so) left the tree: one engine
-	# target for both GPU backends
-	cmake_src_compile strata strata-gguf strata-dequant strata-plan
-
-	# the picture reader, its own CMake tree (configured in src_configure); BUILD_DIR goes back to
-	# the engine's folder afterwards, src_install reads the binaries from there
-	BUILD_DIR="${WORKDIR}/vision-build"
-	cmake_src_compile strata-vision
-	BUILD_DIR="${CMAKE_USE_DIR}_build"
-
-	# the shape engines (cuda only), each configured in src_configure into its own build dir
+	# target for both GPU backends. The picture reader and shape engines are independent CMake trees,
+	# so build them concurrently instead of serializing their compilation.
+	local -a build_dirs=(
+		"${BUILD_DIR}"
+		"${WORKDIR}/vision-build"
+	)
+	local -a build_targets=(
+		"strata strata-gguf strata-dequant strata-plan"
+		"strata-vision"
+	)
 	if use cuda && use glimmer; then
-		BUILD_DIR="${WORKDIR}/glimmer-build"
-		cmake_src_compile strata-glimmer
-		BUILD_DIR="${CMAKE_USE_DIR}_build"
+		build_dirs+=("${WORKDIR}/glimmer-build")
+		build_targets+=("strata-glimmer")
 	fi
 	if use cuda && use inkling; then
-		BUILD_DIR="${WORKDIR}/inkling-build"
-		cmake_src_compile strata-inkling
-		BUILD_DIR="${CMAKE_USE_DIR}_build"
+		build_dirs+=("${WORKDIR}/inkling-build")
+		build_targets+=("strata-inkling")
 	fi
 	if use cuda && use ling32; then
-		BUILD_DIR="${WORKDIR}/ling32-build"
-		cmake_src_compile strata-ling32
-		BUILD_DIR="${CMAKE_USE_DIR}_build"
+		build_dirs+=("${WORKDIR}/ling32-build")
+		build_targets+=("strata-ling32")
 	fi
 	if use cuda && use nemochonk; then
-		BUILD_DIR="${WORKDIR}/nemochonk-build"
-		cmake_src_compile ncx
-		BUILD_DIR="${CMAKE_USE_DIR}_build"
+		build_dirs+=("${WORKDIR}/nemochonk-build")
+		build_targets+=("ncx")
 	fi
+
+	# Do not let every Ninja queue use the full MAKEOPTS budget. Divide that budget
+	# between the projects; when it is smaller than the project count, use batches
+	# of one-job builds. This keeps the number of active compile jobs bounded.
+	local total_jobs
+	total_jobs=$(get_makeopts_jobs "$(get_nproc)")
+	(( total_jobs > 0 )) || total_jobs=1
+	local project_count=${#build_targets[@]}
+	local loadavg
+	loadavg=$(get_makeopts_loadavg 0)
+	local failed=0 batch_start=0
+
+	while (( batch_start < project_count )); do
+		local batch_size=$(( project_count - batch_start ))
+		if (( batch_size > total_jobs )); then
+			batch_size=${total_jobs}
+		fi
+		local -a pids=() names=()
+		local i index project_jobs
+		for (( i = 0; i < batch_size; i++ )); do
+			index=$(( batch_start + i ))
+			if (( total_jobs >= project_count )); then
+				project_jobs=$(( total_jobs / project_count ))
+				if (( index < total_jobs % project_count )); then
+					(( project_jobs++ ))
+				fi
+			else
+				project_jobs=1
+			fi
+			(
+				BUILD_DIR="${build_dirs[index]}"
+				MAKEOPTS="-j${project_jobs}"
+				NINJAOPTS="-l${loadavg} -j${project_jobs}"
+				cmake_src_compile ${build_targets[index]}
+			) &
+			pids+=("$!")
+			names+=("${build_targets[index]}")
+		done
+
+		# Wait for every job in the batch, including after a failure, so no error is lost.
+		for (( i = 0; i < batch_size; i++ )); do
+			if ! wait "${pids[i]}"; then
+				ewarn "parallel build of ${names[i]} failed"
+				failed=1
+			fi
+		done
+		(( batch_start += batch_size ))
+	done
+
+	(( failed == 0 )) || die "one or more Strata CMake builds failed"
 }
 
 src_install() {
