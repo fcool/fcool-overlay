@@ -323,7 +323,34 @@ src_compile() {
 				BUILD_DIR="${build_dirs[index]}"
 				MAKEOPTS="-j${project_jobs}"
 				NINJAOPTS="-l${loadavg} -j${project_jobs}"
-				cmake_src_compile ${build_targets[index]}
+				# Run in the build directory directly: cmake_src_compile's fatal
+				# error paths can signal the master shell. nonfatal eninja/emake
+				# returns failures to wait for aggregation.
+				if [[ ${CMAKE_MAKEFILE_GENERATOR} == ninja ]]; then
+					[[ -e ${BUILD_DIR}/build.ninja ]] || {
+						echo "build.ninja not found in ${BUILD_DIR}" >&2
+						exit 1
+					}
+					cd "${BUILD_DIR}" || exit 1
+					if [[ ${CMAKE_VERBOSE} == OFF ]]; then
+						NINJA_VERBOSE=OFF
+					fi
+					nonfatal eninja ${build_targets[index]}
+				elif [[ ${CMAKE_MAKEFILE_GENERATOR} == emake ]]; then
+					[[ -e ${BUILD_DIR}/Makefile ]] || {
+						echo "Makefile not found in ${BUILD_DIR}" >&2
+						exit 1
+					}
+					cd "${BUILD_DIR}" || exit 1
+					if [[ ${CMAKE_VERBOSE} == OFF ]]; then
+						nonfatal emake ${build_targets[index]}
+					else
+						nonfatal emake VERBOSE=1 ${build_targets[index]}
+					fi
+				else
+					echo "unsupported CMake generator: ${CMAKE_MAKEFILE_GENERATOR}" >&2
+					exit 1
+				fi
 			) &
 			pids+=("$!")
 			names+=("${build_targets[index]}")
